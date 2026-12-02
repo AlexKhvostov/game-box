@@ -96,7 +96,9 @@ export function recordCommand(streamId:string,rows:readonly Attempt[],totals:Rec
     if(completedRecord(a)){next.completed++;next.reward+=roundReward(a);}
   }
   if(!selected.length)throw Error('journal_invalid');
-  return {action:'daily_records_commit',streamId,from:selected[0]!.recordSequence!,
+  const completedByDayUtc:Record<string,number>={};
+  for(const a of selected)if(completedRecord(a)){const day=recordDay(a);completedByDayUtc[day]=(completedByDayUtc[day]??0)+1;}
+  return {action:'daily_records_commit',streamId,completedByDayUtc,from:selected[0]!.recordSequence!,
     through:selected.at(-1)!.recordSequence!,rulesRevision:selected[0]!.config.revision,
     days:recordDays(selected),totals:next,records};
 }

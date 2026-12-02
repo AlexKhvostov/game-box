@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import {computed,ref,nextTick,onMounted,onBeforeUnmount} from 'vue';
+import {state} from '../services/game-store';
+import {energyBonusDetails} from '../domain/energy-bonus';
+const bonus=computed(()=>state.profile?energyBonusDetails(state.profile.wallet.simpleBonus):null);
 import LoadingClock from '../components/LoadingClock.vue';
 import {telegram} from '../platform/telegram';
 import ParityDialog from '../components/ParityDialog.vue';
@@ -63,6 +66,7 @@ function closeDetail(){
     <template #eyebrow><small class="port-level-caption">{{level>=6?(ru?'LVL 6 · ВСЕ СТУПЕНИ СОБРАНЫ':'LVL 6 · ALL MEDAL TIERS COMPLETE'):`LVL ${level} · ${ru?'до':'to'} LVL ${level+1} · ${model.levelCounts[level-1]??0}/${personalSeriesCount}`}}</small></template>
     <template #header><button class="port-level-info" :aria-label="ru?'Уровень игрока':'Player level'" @click="openLevelHelp"><LevelBadge :level="level" :locale="locale"/><i>i</i></button></template>
     <div class="port-achievement-content">
+      <p v-if="bonus?.addition!=null" class="collection-bonus">{{ru?'Прибавка к регулярному бонусу за уровень':'Level addition to each regular bonus'}} <EnergyAmount :amount="bonus.addition" prefix="+"/></p>
       
       <div class="own-achievement-stats" role="group" :lang="locale" :aria-label="ru?'Кубок, рекорд и попытки':'Cup, record and attempts'">
         <button type="button" data-achievement-stat="cup"

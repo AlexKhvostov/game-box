@@ -1,3 +1,8 @@
+import {RequestBudget} from '../domain/request-budget';
+import {captureProfileConfig,hydrateProfile} from '../domain/profile-payload';
+const bootstrapBudget=new RequestBudget(),deliveryBudget=new RequestBudget(),achievementBudget=new RequestBudget();
+let achievementsFreshAt=0;
+import {configureEvents,recordRequestResult,recordOwnEvent,ownEvents} from './player-events';
 import { computed, reactive, shallowRef, ref, toRaw, watch } from 'vue';
 import {parseLevelRanking,parsePublicPlayerMedals,type LevelRankEntry} from '../domain/level-ranking';
 import {DailyBestRead,emptyDailyBest,utcDay} from '../domain/daily-best-read';
@@ -39,16 +44,19 @@ export function markLevelPresented(level:number,owner:string){if(owner!==state.p
 export async function refreshAchievements():Promise<void>{
  if(awardSync)return awardSync;if(disposed||!state.initialized||!state.localAwardsSupported||roundInProgress()||document.hidden||telegram()?.isActive===false)return;
  const owner=state.profile!.id,epoch=generation,current=journal,ledger=awardLedger(owner)!;
+ if(!achievementBudget.ready()||!ledger.pendingAcknowledgements.length&&Date.now()-achievementsFreshAt<30000)return;
  awardSync=(async()=>{
-  while(ledger.pendingAcknowledgements.length){const ids=ledger.pendingAcknowledgements.slice(0,50);await request({action:'achievements_ack',ack:ids});if(epoch!==generation||owner!==state.profile?.id)return;ledger.confirmAcknowledgements(ids);awardsChanged();}
+  while(ledger.pendingAcknowledgements.length){if(disposed||epoch!==generation||document.hidden||roundInProgress()||telegram()?.isActive===false)return;const ids=ledger.pendingAcknowledgements.slice(0,50);await request({action:'achievements_ack',ack:ids});if(epoch!==generation||owner!==state.profile?.id)return;ledger.confirmAcknowledgements(ids);awardsChanged();}
+  if(disposed||epoch!==generation||document.hidden||roundInProgress()||telegram()?.isActive===false)return;
   const drained=!!current&&current.pending.length===0;
   await request({action:'achievements_state',...(drained?ledger.backfillRequest:{personalMedalsVersion:3})});
- })().finally(()=>{awardSync=null;});return awardSync;
+  achievementsFreshAt=Date.now();achievementBudget.succeeded();
+ })().catch(error=>{achievementBudget.failed();throw error;}).finally(()=>{awardSync=null;});return awardSync;
 }
 function projectFinishedRun(entry:Attempt){if(!entry.result||!entry.localAwards)return;const ledger=awardLedger(entry.owner);ledger?.completeRun({requestId:entry.requestId,roundId:entry.roundId,owner:entry.owner,...entry.result,hadJump:entry.jump,hadHelmet:entry.helmet,frozen:entry.localAwards});if(!state.presentation.cupAutoCelebrationsEnabled)ledger?.suppressCupCeremonies();awardsChanged();}
 
 export const state = reactive({ profile: null as Profile | null, config: null as GameConfig | null, platform: null as PlatformConfig | null,
-  initialized: false, online: true, connection: 'unknown' as ConnectionStatus, busy: false, externalBusy: false, error: '', notice: '',windowClosing:false, screen: '' as string, parent: '',
+  parityContract:0,onboardingDue:false,onboardingRequest:'' as ''|'auto'|'manual',initialized: false, online: true, connection: 'unknown' as ConnectionStatus, busy: false, externalBusy: false, error: '', notice: '',windowClosing:false, screen: '' as string, parent: '',
   inviteNoticeOpen:false,
   helmet: false, jump: false, history: [] as Attempt[], periods: {} as Record<string, Score[]>,
   dailyBest:emptyDailyBest(),dailyBestReady:false,
@@ -78,19 +86,20 @@ export function markInvitePresented(id:string,owner:string){if(owner!==state.pro
 export function acknowledgeInviteReward(id:string){inviteJournal()?.acknowledge(id);inviteRevision.value++;void syncInviteRewards({refreshProfile:false}).catch(()=>{});}
 let inviteSync:Promise<void>|null=null,lastRulesPrefetch=0;
 export function syncInviteRewards(options:{refreshProfile?:boolean}={}):Promise<void>{
-  if(disposed||!state.initialized||document.hidden||roundInProgress()||telegram()?.isActive===false)return Promise.resolve();
+  if(disposed||!state.initialized||!state.online||document.hidden||roundInProgress()||telegram()?.isActive===false)return Promise.resolve();
   if(inviteSync)return inviteSync;
   const owner=state.profile!.id,epoch=generation,journal=inviteJournal(owner)!;
   inviteSync=(async()=>{
     for(const id of journal.pending){
+      if(disposed||epoch!==generation||document.hidden||roundInProgress()||telegram()?.isActive===false)return;
       try{await request({action:'invite_reward_ack',eventId:id});}
       catch(error){if(!(error instanceof ApiError)||error.code!=='invite_reward_not_found')throw error;}
       if(disposed||epoch!==generation||owner!==state.profile?.id)return;
       journal.confirm(id);inviteRevision.value++;
     }
-    // Match AndroidConfigSession: one idle rules/profile prefetch per 30s.
+    // Event-driven refresh only; coalesce repeated lifecycle notifications for 30s.
     // ACK responses already carry the updated wallet; startup has a fresh guest.
-    if(options.refreshProfile!==false&&Date.now()-lastRulesPrefetch>=30000){
+    if(!disposed&&epoch===generation&&!document.hidden&&!roundInProgress()&&telegram()?.isActive!==false&&options.refreshProfile!==false&&Date.now()-lastRulesPrefetch>=30000){
       lastRulesPrefetch=Date.now();
       await request({action:'profile',includeGameConfig:true});
     }
@@ -104,11 +113,12 @@ let disposed = false;
 let pendingConfig: GameConfig | null = null, serverAnchor = 0, monotonicAnchor = 0;
 let requestSerial = 0, configSerial = 0, platformSerial = 0,presentationPinned=false;
 let liveResultId='';
+let bootstrapPending=false;
 let bootstrapHash='',bootstrapIdentity:OfflineIdentity|null=null,profileReceivedAt=0;
 let initializationFlight:Promise<void>|undefined;
 let bootstrapRetry:ReturnType<typeof setTimeout>|undefined,bootstrapFlight:Promise<void>|undefined;
 function dailyBestAllowed(){return !disposed&&state.initialized&&state.dailyBestReady&&!!state.profile&&state.online&&!document.hidden&&telegram()?.isActive!==false&&!roundInProgress()&&!state.screen&&!state.windowClosing&&!state.busy&&!state.externalBusy&&!state.inviteNoticeOpen;}
-const dailyHead=new DailyBestRead(async()=>{const epoch=generation;try{return await api.execute({action:'daily_best'});}catch(error){if(!disposed&&epoch===generation)blockRevokedSession(error);throw error;}},value=>{state.dailyBest=value;},dailyBestAllowed);
+const dailyHead=new DailyBestRead(async()=>{const epoch=generation;try{return await api.execute({action:'daily_best',parityVersion:1});}catch(error){if(!disposed&&epoch===generation)blockRevokedSession(error);throw error;}},value=>{state.dailyBest=value;},dailyBestAllowed);
 const stopDailyOwner=watch(()=>state.profile?.id??'',owner=>dailyHead.setOwner(owner),{flush:'sync'});
 export function refreshDailyBest(force=false){dailyHead.setOwner(state.profile?.id??'');return dailyHead.refresh(force);}
 // Called by the existing HUD second tick only on UTC-day changes, never as TTL polling.
@@ -159,14 +169,16 @@ function history() { state.history = journal?.all ?? []; }
 function accept(result: ApiResult, serial: number) {
   if(result.telegramPresentation&&!presentationPinned&&!world.value?.playing){presentationPinned=true;const p=result.telegramPresentation;state.presentation={enemyReactionsEnabled:p.enemyReactionsEnabled===true,characterSettingsEnabled:p.characterSettingsEnabled===true,cupAutoCelebrationsEnabled:p.cupAutoCelebrationsEnabled===true,startupLoadingMinMs:Number.isFinite(p.startupLoadingMinMs)?Math.max(0,Math.min(10000,p.startupLoadingMinMs)):2000};}
   const owner=result.profile?.id??state.profile?.id;
-  if(owner&&journal?.owner===owner){
+  // Board freshness metadata is not an achievement threshold snapshot.
+  if(owner&&journal?.owner===owner&&(result.profile||result.achievements)){
     const ledger=awardLedger(owner)!,through=result.profile?.recordStreams?.[journal.recordStreamId]??0;
     const accounted=journal.accountedRecordIds(through);
     ledger.accept(result,accounted);
     if(!state.presentation.cupAutoCelebrationsEnabled)ledger.suppressCupCeremonies();
     awardsChanged();
-  }else if(owner)pendingAwardResponse=result;
+  }else if(owner&&(result.profile||result.achievements))pendingAwardResponse=result;
   if(result.localAwardsSupported===true)state.localAwardsSupported=true;
+  if(result.profile)state.parityContract=result.parityContract===1?1:0;
 
   if(result.offlineIdentity?.environment==='production'&&/^\d{5,15}$/.test(result.offlineIdentity.botId??'')&&/^\d+$/.test(result.offlineIdentity.subject??''))bootstrapIdentity=result.offlineIdentity;
   if (result.profile) {
@@ -194,10 +206,10 @@ export const errorText = (error: unknown) => {
   const code = error instanceof Error ? error.message : String(error);
   const transportMessage = transportErrorText(code,state.locale); if(transportMessage)return transportMessage;
   const english:Record<string,string>={
-    native_telegram_required:'Open this game in the Telegram app.', api_not_configured:'The game connection is being configured.', qa_server_unavailable:'The local test server is not running.', insufficient_energy:'Not enough energy.', nickname_taken:'This name is already taken.', nickname_invalid:'Use 2–24 characters for your name.', nickname_prohibited:'Choose another name.', bonus_not_ready:'Your bonus is still recharging.', feedback_locked:'Feedback unlocks after spending 100 energy.', feedback_length:'Write 20–1000 characters.', invite_self:'You cannot invite yourself.', invite_not_found:'Invite code not found.', invite_already_bound:'Your inviter is already assigned.', invite_code_invalid:'Check the invite code.', invite_cursor_invalid:'The invitation list changed. Refresh and try again.', storage_unavailable:'Could not save data on this device. Free storage space and retry.', public_rules_required:'Accept the community rules first.', rules_changed:'Settings have changed. Wait for synchronization.', telegram_session_expired:'Your Telegram session expired. Close and reopen the game.', profile_disabled:'This profile is unavailable.', ad_daily_limit:'Today’s ad reward limit has been reached.', ad_not_ready:'Please wait before watching another video.', another_window_active:'The game is open in another window. Close it and retry.', browser_update_required:'Update Telegram: this browser does not support safe game storage.', ad_unavailable:'Ads are unavailable. Please try later.', ad_age_restricted:'Ads are available to adults only. Other energy sources remain available.', invoice_expired:'This invoice expired. Tap again to create a new one.', checkout_in_progress:'Another checkout is already in progress.', stars_unavailable:'Purchases are not available yet.', subscription_active:'You already have an active subscription.', qa_account_locked:'This temporary test is reserved for another account.'
+    native_telegram_required:'Open this game in the Telegram app.', api_not_configured:'The game connection is being configured.', qa_server_unavailable:'The local test server is not running.', insufficient_energy:'Not enough energy.', nickname_taken:'This name is already taken.', nickname_invalid:'Use 2–24 characters for your name.', nickname_prohibited:'Choose another name.', bonus_not_ready:'Your bonus is still recharging.', feedback_locked:'Feedback unlocks after spending 100 energy.', feedback_length:'Write 20–1000 characters.', invite_cycle:'This code creates a circular invitation chain. Choose another code.', invite_not_new_player:'You are no longer a new player. You have completed 100 games or more.', invite_chain_unavailable:'Could not verify the invitation chain. Please try again later.', invite_self:'You cannot invite yourself.', invite_not_found:'Invite code not found.', invite_already_bound:'Your inviter is already assigned.', invite_code_invalid:'Check the invite code.', invite_cursor_invalid:'The invitation list changed. Refresh and try again.', storage_unavailable:'Could not save data on this device. Free storage space and retry.', public_rules_required:'Accept the community rules first.', rules_changed:'Settings have changed. Wait for synchronization.', telegram_session_expired:'Your Telegram session expired. Close and reopen the game.', profile_disabled:'This profile is unavailable.', ad_daily_limit:'Today’s ad reward limit has been reached.', ad_not_ready:'Please wait before watching another video.', another_window_active:'The game is open in another window. Close it and retry.', browser_update_required:'Update Telegram: this browser does not support safe game storage.', ad_unavailable:'Ads are unavailable. Please try later.', ad_age_restricted:'Ads are available to adults only. Other energy sources remain available.', invoice_expired:'This invoice expired. Tap again to create a new one.', checkout_in_progress:'Another checkout is already in progress.', stars_unavailable:'Purchases are not available yet.', subscription_active:'You already have an active subscription.', qa_account_locked:'This temporary test is reserved for another account.'
   };
   if(state.locale==='en')return english[code]??'Could not confirm this action. Please retry.';
-  const labels: Record<string, string> = { native_telegram_required: 'Откройте игру в приложении Telegram.', api_not_configured: 'Подключение игры ещё настраивается.', qa_server_unavailable: 'Локальный тестовый сервер не запущен.', insufficient_energy: 'Недостаточно энергии.', nickname_taken: 'Это имя уже занято.', nickname_invalid: 'Имя: от 2 до 24 символов.', nickname_prohibited: 'Выберите другое имя.', bonus_not_ready: 'Бонус ещё заряжается.', feedback_locked: 'Отзыв откроется после траты 100 энергии.', feedback_length: 'Напишите от 20 до 1000 символов.', invite_self: 'Нельзя пригласить самого себя.', invite_not_found: 'Код не найден.', invite_already_bound: 'Пригласивший уже указан.', invite_code_invalid: 'Проверьте код приглашения.', storage_unavailable: 'Не удалось сохранить данные на устройстве. Освободите место и повторите.', public_rules_required: 'Сначала примите правила сообщества.', rules_changed: 'Настройки обновились. Подождите синхронизации.', telegram_session_expired: 'Сессия Telegram закончилась. Закройте и откройте игру снова.', profile_disabled: 'Этот профиль недоступен.', ad_daily_limit: 'Лимит рекламных наград на сегодня исчерпан.', ad_not_ready: 'Подождите перед следующим просмотром.' };
+  const labels: Record<string, string> = { native_telegram_required: 'Откройте игру в приложении Telegram.', api_not_configured: 'Подключение игры ещё настраивается.', qa_server_unavailable: 'Локальный тестовый сервер не запущен.', insufficient_energy: 'Недостаточно энергии.', nickname_taken: 'Это имя уже занято.', nickname_invalid: 'Имя: от 2 до 24 символов.', nickname_prohibited: 'Выберите другое имя.', bonus_not_ready: 'Бонус ещё заряжается.', feedback_locked: 'Отзыв откроется после траты 100 энергии.', feedback_length: 'Напишите от 20 до 1000 символов.', invite_cycle: 'Этот код создаёт замкнутую цепочку приглашений. Выберите другой код.', invite_not_new_player: 'Вы уже не новый игрок. Сыграно 100 игр или больше.', invite_chain_unavailable: 'Сейчас не удалось проверить цепочку приглашений. Попробуйте позже.', invite_self: 'Нельзя пригласить самого себя.', invite_not_found: 'Код не найден.', invite_already_bound: 'Пригласивший уже указан.', invite_code_invalid: 'Проверьте код приглашения.', storage_unavailable: 'Не удалось сохранить данные на устройстве. Освободите место и повторите.', public_rules_required: 'Сначала примите правила сообщества.', rules_changed: 'Настройки обновились. Подождите синхронизации.', telegram_session_expired: 'Сессия Telegram закончилась. Закройте и откройте игру снова.', profile_disabled: 'Этот профиль недоступен.', ad_daily_limit: 'Лимит рекламных наград на сегодня исчерпан.', ad_not_ready: 'Подождите перед следующим просмотром.' };
   if (code === 'another_window_active') return 'Игра уже открыта в другом окне. Закройте его и повторите.';
   if (code === 'browser_update_required') return 'Обновите Telegram: текущая версия не поддерживает безопасное сохранение игры.';
   if(code==='invoice_expired')return 'Счёт устарел. Нажмите ещё раз, чтобы создать новый.';
@@ -212,12 +224,20 @@ export async function request(body: Record<string, unknown>,beforeAccept?:(resul
   try{
     const known=(pendingConfig??state.config)?.revision;
     const averageDisabled=body.action!=='round_start'||body.averageDisabled===true;
-    const result=await api.execute({localAwardsVersion:1,silentBackfillVersion:1,invitationMedalsVersion:2,...body,...(averageDisabled?{averageDisabled:true}:{}),...(body.includeGameConfig===true&&known?{knownConfigRevision:known}:{})});
+    const captured=captureProfileConfig(state.profile?toRaw(state.profile):null);
+    const result=await api.execute({rankingSnapshotVersion:1,profilePayloadVersion:1,...(body.action!=='guest'&&captured?{knownEnergyConfigHash:captured.hash}:{}),parityVersion:1,levelBonusVersion:1,localAwardsVersion:1,silentBackfillVersion:1,invitationMedalsVersion:2,...body,...(averageDisabled?{averageDisabled:true}:{}),...(body.includeGameConfig===true&&known?{knownConfigRevision:known}:{})});
     if(disposed)throw new Error('store_disposed');
     if(epoch!==generation)throw new Error('store_session_changed');
-    beforeAccept?.(result);accept(result,serial);return result;
+    hydrateProfile(result,captured);
+    beforeAccept?.(result);accept(result,serial);
+    if(body.includeGameConfig===true&&result.profile)lastRulesPrefetch=Date.now();
+    configureEvents({owner:state.profile?.id??'',supported:state.parityContract===1},async(owner,events)=>api.execute({action:'user_events',expectedOwner:owner,events}));
+    recordRequestResult(body.action,body.period,state.screen||'home');return result;
   }catch(error){
-
+    recordRequestResult(body.action,body.period,state.screen||'home',error);
+    if(body.action==='invites_bind'&&error instanceof Error&&error.message==='invite_not_new_player'&&!disposed&&epoch===generation){
+      try{await request({action:'invites_state',inviteContract:3});}catch{/* Keep the original refusal. */}
+    }
     if(!disposed&&(epoch===generation||(error instanceof Error&&error.message==='owner_changed')))blockRevokedSession(error);
     throw error;
   }
@@ -255,14 +275,14 @@ async function openJournal(owner:string){
   awardsChanged();history();state.initialized=true;
 }
 function refreshBootstrap():Promise<void>{
-  if(disposed)return Promise.resolve();
+  if(disposed||document.hidden||telegram()?.isActive===false||roundInProgress()||bootstrapBudget.failureCount>3||!bootstrapBudget.ready())return Promise.resolve();
   if(bootstrapFlight)return bootstrapFlight;
   if(bootstrapRetry){clearTimeout(bootstrapRetry);bootstrapRetry=undefined;}
   const epoch=generation;
   bootstrapFlight=(async()=>{
     try{
       const result=await request({action:'guest',includeGameConfig:true,nicknameAutoLocked:state.history.length>0});
-      lastRulesPrefetch=Date.now();
+      bootstrapPending=false;bootstrapBudget.succeeded();lastRulesPrefetch=Date.now();
       if(!state.initialized)await openJournal(result.profile!.id);
       if(disposed||epoch!==generation)return;
       state.dailyBestReady=true;void refreshDailyBest();void syncInviteRewards({refreshProfile:false}).catch(()=>{});void refreshAchievements().catch(()=>{});
@@ -271,8 +291,10 @@ function refreshBootstrap():Promise<void>{
     }catch(error){
       if(disposed||epoch!==generation)return;
       if(error instanceof ApiError&&(error.source==='transport'||error.code==='service_unavailable')){
+        bootstrapPending=true;
         if(!state.initialized)state.error=errorText(error);
-        bootstrapRetry=setTimeout(()=>{bootstrapRetry=undefined;void refreshBootstrap();},5000);
+        const delay=bootstrapBudget.failed(error.retryAfterMs);
+        if(bootstrapBudget.failureCount<=3)bootstrapRetry=setTimeout(()=>{bootstrapRetry=undefined;void refreshBootstrap();},delay);
       }else if(!state.initialized)state.error=errorText(error);
       else state.notice=errorText(error);
     }
@@ -397,7 +419,7 @@ async function sendDaily(current:RoundJournal,owner:string,epoch:number){
     const checkpoint=parseRecordRead(read,days);
     state.recordMaxima={...state.recordMaxima,...checkpoint.maxima};
     if(checkpoint.through)retireDaily(current,checkpoint.through,checkpoint.recordAcks);
-    if(roundInProgress())return;
+    if(roundInProgress()||document.hidden||telegram()?.isActive===false||!state.online)return;
     rows=recordPrefix(current.recordPending);
     if(!rows.length){lastCounterSync=Date.now();forceRecordSync=false;return;}
     if(rows[0]!.recordSequence!==checkpoint.through+1)throw Error('daily_sequence_gap');
@@ -418,7 +440,7 @@ async function sendDaily(current:RoundJournal,owner:string,epoch:number){
     }
     if(reply.through!==command.through||!Array.isArray(reply.recordAcks))throw Error('daily_ack_invalid');
     retireDaily(current,reply.through,reply.recordAcks);
-    lastCounterSync=Date.now();
+    lastCounterSync=Date.now();deliveryBudget.succeeded();achievementsFreshAt=0;
     if(reply.recordAcks.some((ack:RecordAck)=>Array.isArray(ack.improved)&&ack.improved.length)){
       invalidateRankingReads();
       if(state.screen==='ranking')void refreshBoards().catch(()=>{});
@@ -427,7 +449,7 @@ async function sendDaily(current:RoundJournal,owner:string,epoch:number){
   }catch(error){
     if(!active())return;
     if(!(error instanceof ApiError&&error.code==='result_time_pending'))state.recordError=errorText(error);
-    const wait=error instanceof ApiError&&error.retryAfterMs?Math.min(3600000,error.retryAfterMs+100):5000;
+    const wait=deliveryBudget.failed(error instanceof ApiError&&error.retryAfterMs?Math.min(3600000,error.retryAfterMs+100):0);
     later(wait);
   }finally{
     if(active())state.recordSending=false;
@@ -436,17 +458,21 @@ async function sendDaily(current:RoundJournal,owner:string,epoch:number){
 export async function flush(forceRecords=false) {
   if (disposed||!state.initialized) return;
   forceRecordSync=forceRecordSync||forceRecords;
-  if(roundInProgress())return;
+  if(roundInProgress()||document.hidden||telegram()?.isActive===false||!state.online)return;
+  if(!deliveryBudget.ready()){later(deliveryBudget.wait());return;}
   needsWork = true;
   if (flushing || !journal) return flushing;
-  const current = journal, owner = state.profile!.id, epoch = generation;
+  const current = journal, owner = state.profile!.id, epoch = generation,hadPending=journal.pending.length>0;
   flushing = (async () => {
     do {
     needsWork = false;
+    // A concurrent flush may have requested another drain while HTTP failed.
+    // Re-check the budget inside the loop, not only at its public entry point.
+    if(!deliveryBudget.ready()){later(deliveryBudget.wait());return;}
     // Only unfinished work from versions before daily record delivery uses the
     // original three calls. A new run never creates a legacy server round.
     for (let entry of current.pending.filter(a=>a.recordSequence===undefined)) {
-      if (disposed || epoch !== generation || owner !== state.profile?.id||roundInProgress()) return;
+      if (disposed || epoch !== generation || owner !== state.profile?.id||roundInProgress()||document.hidden||telegram()?.isActive===false||!state.online) return;
       try {
         if (entry.phase === 'prepared') {
           await request({ action: 'round_start', requestId: entry.requestId, averageDisabled: entry.averageDisabled, proofVersion: entry.proofVersion??1, personalMedalsVersion:entry.personalMedalsVersion??entry.localAwards?.personalMedalsVersion??1,rankingSnapshotId:entry.localAwards?.rankingSnapshot?.id, rulesRevision: entry.config.revision, revision: entry.config.config.economy.androidEnergyV2.revision, helmet: entry.helmet, jump: entry.jump },result=>{
@@ -454,8 +480,10 @@ export async function flush(forceRecords=false) {
             current.update(entry.requestId,{phase:'started',roundId:result.roundId,debitWalletVersion:result.profile.walletVersion});history();
           });
         }
+        if(disposed||epoch!==generation||roundInProgress()||document.hidden||telegram()?.isActive===false||!state.online)return;
         entry = current.all.find(a => a.requestId === entry.requestId)!;
         if (entry.phase === 'started') { await request({ action: 'round_activate', requestId: entry.requestId }); current.update(entry.requestId, { phase: 'activated' }); activationAge.set(entry.requestId, now()); history(); }
+        if(disposed||epoch!==generation||roundInProgress()||document.hidden||telegram()?.isActive===false||!state.online)return;
         entry = current.all.find(a => a.requestId === entry.requestId)!;
         if (entry.abandoned && entry.phase === 'activated') { current.update(entry.requestId, { phase: 'abandoned' }); history(); continue; }
         if (entry.result && entry.phase === 'activated') {
@@ -483,11 +511,11 @@ export async function flush(forceRecords=false) {
         if (error instanceof ApiError && ['insufficient_energy', 'rules_changed', 'revision_mismatch', 'update_required', 'result_proof_invalid', 'round_canceled', 'result_metrics_invalid'].includes(error.code)) {
           awardLedger(owner)?.rejectRun(entry.requestId);awardsChanged();
           if (['insufficient_energy','rules_changed','revision_mismatch','update_required'].includes(error.code)) {
-            try { await request({ action: 'profile', includeGameConfig: true }); } catch (refreshError) { deliveryNotice(refreshError); later(5000); return; }
+            try { await request({ action: 'profile', includeGameConfig: true }); } catch (refreshError) { deliveryNotice(refreshError); later(deliveryBudget.failed()); return; }
           }
           current.update(entry.requestId, { phase: 'rejected', error: error.code }); history();
         } else {
-          const wait = error instanceof ApiError && error.retryAfterMs ? Math.min(3600000, error.retryAfterMs + 100) : 5000;
+          const wait = deliveryBudget.failed(error instanceof ApiError && error.retryAfterMs ? Math.min(3600000, error.retryAfterMs + 100) : 0);
           later(wait);
           deliveryNotice(error); return;
         }
@@ -495,8 +523,8 @@ export async function flush(forceRecords=false) {
     }
     if(!disposed&&epoch===generation&&current===journal)await sendDaily(current,owner,epoch);
     } while (needsWork);
-    if(!roundInProgress()&&!current.pending.length)void refreshAchievements().catch(()=>{});
-  })().catch(error => { if (!disposed) { deliveryNotice(error); later(5000); } }).finally(() => { flushing = null; if (!disposed && needsWork) { needsWork = false; queueMicrotask(() => { void flush(); }); } });
+    if(hadPending&&!roundInProgress()&&!current.pending.length){deliveryBudget.succeeded();achievementsFreshAt=0;void refreshAchievements().catch(()=>{});}
+  })().catch(error => { if (!disposed) { deliveryNotice(error); later(deliveryBudget.failed()); } }).finally(() => { flushing = null; if (!disposed && needsWork) { needsWork = false; queueMicrotask(() => { void flush(); }); } });
   return flushing;
 }
 export async function action(callback: () => Promise<unknown>) {
@@ -514,7 +542,7 @@ export async function walletOperation(kind: string, args: Record<string, unknown
     const shown=storage.get<string[]>(`rewarded-operations:${owner}`,[]);
     if(!shown.includes(id)){
       storage.set(`rewarded-operations:${owner}`,[...shown,id].slice(-600));
-      emitResultReward({key:id,owner,amount:grant.amount,after:state.profile.wallet.energy,provisional:false,kind:'wallet'});
+      emitResultReward({key:id,owner,amount:grant.amount,after:state.profile.wallet.energy,provisional:false,kind:'wallet',bonus:kind==='energy_bonus_claim'});
     }
   }
   storage.set(key, null); return result;
@@ -531,7 +559,7 @@ export function refreshBoards(force = false):Promise<void> {
   const key=`${epoch}:${owner}:${board}`,pending=boardFlights.get(key);
   if(pending)return pending;
   const stamp=Date.now(),last=boardFresh.get(key);
-  if(!force&&last&&stamp-last<20000&&new Date(last).toISOString().slice(0,10)===new Date(stamp).toISOString().slice(0,10))return Promise.resolve();
+  if(!force&&last&&stamp-last<30000&&new Date(last).toISOString().slice(0,10)===new Date(stamp).toISOString().slice(0,10))return Promise.resolve();
   const operation=(async()=>{
     const result=await request(board==='levels'?{action:'level_rankings'}:{action:'scores',period});
     if(epoch!==generation||owner!==state.profile?.id)return;
@@ -567,15 +595,18 @@ export async function moreInvites() {
   })().finally(()=>{invitePage=null;});
   return invitePage;
 }
+const eventContextStop=watch(()=>[state.profile?.id,state.parityContract,world.value?.playing,impactActive.value,state.screen],()=>{configureEvents({owner:state.profile?.id??'',supported:state.parityContract===1,playing:roundInProgress(),active:!document.hidden&&telegram()?.isActive!==false});},{flush:'sync'});
+const eventScreenStop=watch(()=>state.screen,(screen,previous)=>{if(previous)recordOwnEvent('window_closed',{window:previous.replace(/-/g,'_')});if(screen)recordOwnEvent('window_opened',{window:screen.replace(/-/g,'_')});});
+const eventFlush=setInterval(()=>{configureEvents({active:!document.hidden&&telegram()?.isActive!==false});void ownEvents.flush();},60000);
 let navigation: string[] = [];
 let replayGate:(()=>Promise<unknown>)|undefined,replayPending=false;
 export function installReplayGate(gate:()=>Promise<unknown>){replayGate=gate;return()=>{if(replayGate===gate)replayGate=undefined;};}
 export async function returnToPlay(){
  if(failedFinish.value||replayPending||state.externalBusy)return;
  const owner=state.profile?.id,epoch=generation;replayPending=true;
- try{if(replayGate&&state.screen==='result'&&!state.bestResult)await replayGate();}
+ try{if(replayGate&&state.screen==='result'&&!state.bestResult&&!state.onboardingDue)await replayGate();}
  catch{/* Optional advertising never blocks another run. */}
- finally{replayPending=false;if(epoch===generation&&owner===state.profile?.id&&state.screen==='result')openScreen(energy.value<attemptCost.value?'energy':'');}
+ finally{replayPending=false;if(epoch===generation&&owner===state.profile?.id&&state.screen==='result'){if(energy.value>=attemptCost.value)state.onboardingRequest='auto';openScreen(energy.value<attemptCost.value?'energy':'');}}
 }
 export function openScreen(screen: string, parent = '') {
   if(state.windowClosing)return;
@@ -600,16 +631,16 @@ function changeWindow(apply:()=>void){
 export function closeScreen(options:{immediate?:boolean}={}){if(failedFinish.value||state.windowClosing)return;const apply=()=>{state.screen=navigation.pop()??'';if(state.screen!=='result'&&state.screen!=='share')state.bestResult=null;state.parent=navigation.at(-1)??'';state.error='';};if(options.immediate)apply();else changeWindow(apply);}
 export function back(){if(closeTopOverlay())return;closeScreen();}
 
-const online = () => { if (!disposed) { void api.checkConnection().then(()=>flush(true)); void refreshDailyBest(); void syncInviteRewards().then(()=>refreshAchievements()).catch(()=>{}); } };
+const online = () => { if (!disposed&&!document.hidden&&telegram()?.isActive!==false) { bootstrapBudget.succeeded(); void api.checkConnection().then(()=>{if((!state.initialized||bootstrapPending)&&bootstrapHash)void refreshBootstrap();else void flush(true);}); void refreshDailyBest(); void syncInviteRewards().then(()=>refreshAchievements()).catch(()=>{}); } };
 const offline = () => { if (!disposed) void api.checkConnection(); };
-const activity = () => { if (!disposed) { const active = !document.hidden && telegram()?.isActive !== false; api.setActive(active); if (active) {void refreshDailyBest();void flush(true);void syncInviteRewards().then(()=>refreshAchievements()).catch(()=>{});} } };
+let wasForeground=!document.hidden&&telegram()?.isActive!==false;
+const activity = () => { if (!disposed) { const active = !document.hidden && telegram()?.isActive !== false; if(active&&!wasForeground)bootstrapBudget.succeeded();wasForeground=active;api.setActive(active);configureEvents({active}); if (active) {if((!state.initialized||bootstrapPending)&&bootstrapHash)void refreshBootstrap();void refreshDailyBest();void flush(true);void syncInviteRewards().then(()=>refreshAchievements()).catch(()=>{});} } };
 const beforeUnload = (event: BeforeUnloadEvent) => { if (failedFinish.value) { event.preventDefault(); event.returnValue = ''; } };
 window.addEventListener('online', online); window.addEventListener('offline', offline); window.addEventListener('beforeunload', beforeUnload);
 document.addEventListener('visibilitychange',activity); telegram()?.onEvent('activated',activity); telegram()?.onEvent('deactivated',activity); activity();
-// Android's idle prefetch stops while another route covers the game.
-const invitePoll=setInterval(()=>{if(state.initialized&&!state.screen&&!state.windowClosing&&!state.busy&&!state.externalBusy)void syncInviteRewards().catch(()=>{});},30000);
+// No profile heartbeat. ACKs, explicit actions and resume drive synchronization.
 export function disposeStore() {
-  disposed = true;state.dailyBestReady=false;stopDailyIdle();stopDailyOwner();dailyHead.dispose(); generation++;if(closeTimer)clearTimeout(closeTimer);needsWork = false; clearInterval(invitePoll);if (retryTimer) clearTimeout(retryTimer);if(bootstrapRetry)clearTimeout(bootstrapRetry);
+  disposed = true;eventContextStop();eventScreenStop();clearInterval(eventFlush);configureEvents({owner:'',supported:false});state.dailyBestReady=false;stopDailyIdle();stopDailyOwner();dailyHead.dispose(); generation++;if(closeTimer)clearTimeout(closeTimer);needsWork = false; if (retryTimer) clearTimeout(retryTimer);if(bootstrapRetry)clearTimeout(bootstrapRetry);
   api.dispose(); document.removeEventListener('visibilitychange',activity); telegram()?.offEvent('activated',activity); telegram()?.offEvent('deactivated',activity);
   window.removeEventListener('online', online); window.removeEventListener('offline', offline); window.removeEventListener('beforeunload', beforeUnload);
 }

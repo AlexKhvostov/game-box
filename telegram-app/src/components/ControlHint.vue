@@ -8,12 +8,12 @@ const root=ref<HTMLElement>(),overlay=ref<HTMLCanvasElement>(),hand=ref<HTMLElem
 const phase=ref('appearing');
 let ctx:CanvasRenderingContext2D|null=null,route:Path2D,resize:ResizeObserver|undefined;
 let raf=0,previous=0,elapsed=0,alive=true,foreground=true;
-let media:MediaQueryList;
+let media:MediaQueryList|undefined;
 function stop(){if(raf)cancelAnimationFrame(raf);raf=0;previous=0;}
 function permitted(){return alive&&props.active&&foreground&&!document.hidden&&telegram()?.isActive!==false;}
-function ensure(){if(!raf&&permitted()&&!media.matches)raf=requestAnimationFrame(tick);}
+function ensure(){if(!raf&&media&&permitted()&&!media.matches)raf=requestAnimationFrame(tick);}
 function draw(){
-  const el=root.value,cv=overlay.value,field=props.field,p=props.player;if(!el||!cv||!field||!p||!ctx)return;
+  const el=root.value,cv=overlay.value,field=props.field,p=props.player;if(!el||!cv||!field||!p||!ctx||!media)return;
   const rr=el.getBoundingClientRect(),fr=field.getBoundingClientRect(),logicalWidth=el.clientWidth;
   if(!rr.width||!fr.width||!logicalWidth)return;
   const outerScale=rr.width/logicalWidth,width=logicalWidth,height=el.clientHeight;
@@ -42,7 +42,7 @@ function draw(){
   ctx.drawImage(field,sx/380*field.width,sy/380*field.height,bodySize/380*field.width,bodySize/380*field.height,x,y,size,size);
   ctx.restore();
 }
-function tick(now:number){raf=0;if(!permitted()||media.matches){previous=0;return;}
+function tick(now:number){raf=0;if(!permitted()||!media||media.matches){previous=0;return;}
   if(previous)elapsed=(elapsed+Math.max(0,now-previous))%HINT_LOOP_MS;previous=now;draw();ensure();}
 function sync(){stop();draw();ensure();}
 function deactivate(){foreground=false;sync();}
@@ -56,7 +56,7 @@ onMounted(()=>{
   media.addEventListener('change',sync);document.addEventListener('visibilitychange',visibility);
   telegram()?.onEvent('deactivated',deactivate);telegram()?.onEvent('activated',activate);sync();
 });
-onBeforeUnmount(()=>{alive=false;stop();resize?.disconnect();media.removeEventListener('change',sync);
+onBeforeUnmount(()=>{alive=false;stop();resize?.disconnect();media?.removeEventListener('change',sync);
   root.value?.parentElement?.style.removeProperty('--control-hint-copy-opacity');
   document.removeEventListener('visibilitychange',visibility);telegram()?.offEvent('deactivated',deactivate);telegram()?.offEvent('activated',activate);});
 </script>

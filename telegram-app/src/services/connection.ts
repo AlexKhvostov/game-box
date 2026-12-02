@@ -44,6 +44,7 @@ export class ApiTransport {
   private retry: ReturnType<typeof setTimeout> | null = null;
   private lastProbe = -Infinity;
   private retryDelay = 5000;
+  private probeRetries = 0;
   private needsResumeCheck = false;
   private fetcher: typeof fetch;
   private now: () => number;
@@ -60,7 +61,7 @@ export class ApiTransport {
     this.timeoutMs = options.timeoutMs ?? 20000; this.probeTimeoutMs = options.probeTimeoutMs ?? 6000;
     this.cooldownMs = options.cooldownMs ?? 3000;
     this.connection = new ConnectionTracker(status => {
-      if (status === 'online') { this.retryDelay = 5000; this.clearRetry(); }
+      if (status === 'online') { this.retryDelay = 5000; this.probeRetries=0;this.clearRetry(); }
       options.changed?.(status);
     });
   }
@@ -101,7 +102,7 @@ export class ApiTransport {
       } finally {
         clearTimeout(timeout); this.probe = null; this.probeAbort = null;
         if (!this.disposed && this.active && this.needsResumeCheck) queueMicrotask(() => { void this.check(); });
-        else if (!this.disposed && this.active && ['offline', 'checking'].includes(this.connection.status)) {
+        else if (!this.disposed && this.active && ['offline', 'checking'].includes(this.connection.status) && this.probeRetries++<3) {
           this.schedule(this.retryDelay); this.retryDelay = Math.min(30000, this.retryDelay * 2);
         }
       }
@@ -112,11 +113,11 @@ export class ApiTransport {
     if (this.active === active || this.disposed) return;
     this.active = active; this.connection.invalidate(); this.clearRetry();
     if (!active) this.probeAbort?.abort('suspended');
-    else { this.needsResumeCheck = true; void this.check(); }
+    else if(this.connection.status!=='online') { this.probeRetries=0;this.needsResumeCheck = true; void this.check(); }
   }
   dispose() { this.disposed = true; this.active = false; this.connection.invalidate(); this.clearRetry(); this.probeAbort?.abort('disposed'); }
   private clearRetry() { if (this.retry) clearTimeout(this.retry); this.retry = null; }
-  private reached(ticket: Ticket) { if (!this.disposed && this.connection.response(ticket)) { this.retryDelay = 5000; this.clearRetry(); } }
+  private reached(ticket: Ticket) { if (!this.disposed && this.connection.response(ticket)) { this.retryDelay = 5000;this.probeRetries=0;this.clearRetry(); } }
   private schedule(ms: number) {
     if (this.retry || this.disposed || !this.active) return;
     this.retry = setTimeout(() => { this.retry = null; void this.check(); }, Math.max(1, ms));

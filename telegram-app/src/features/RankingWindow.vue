@@ -79,7 +79,7 @@ watch(()=>[state.screen,state.rankingTab,state.period,state.profile?.id],()=>rea
         <button v-analytics="{feature:'ranking_levels',placement:'leaderboard'}" type="button" :class="{selected:levels}"
           :aria-pressed="levels" @click="state.rankingTab='levels'">{{t('Уровни','Levels')}}</button>
       </div>
-      <p class="hint">{{levels?t('Уровни · топ 200','Levels · top 200'):t('Рекорды · топ 200','Records · top 200')}}</p>
+      <p class="hint">{{levels?t('Уровни · топ 200','Levels · top 200'):t('Рекорды · топ 200','Records · top 200')}}</p><button v-if="rankingError&&(levels?levelRows.length:records.length)" class="text-button full" :disabled="rankingLoading" @click="readRanking(true)">{{t('Не удалось обновить · повторить','Could not refresh · retry')}}</button>
       <template v-if="levels">
         <div class="level-rank-grid level-rank-header">
           <span>#</span><span>{{t('Игрок','Player')}}</span><span>{{t('Уровень','Level')}}</span><span>{{t('Медали','Medals')}}</span>

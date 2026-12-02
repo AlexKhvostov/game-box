@@ -1,5 +1,9 @@
 <script setup lang="ts">
 import {computed,ref} from 'vue';
+import {state} from '../services/game-store';
+import {energyBonusDetails} from '../domain/energy-bonus';
+import EnergyAmount from '../components/EnergyAmount.vue';
+const bonus=computed(()=>state.profile?energyBonusDetails(state.profile.wallet.simpleBonus):null);
 import AchievementMedalTile from '../components/AchievementMedalTile.vue';
 import LevelBadge from '../components/LevelBadge.vue';
 import ParityDialog from '../components/ParityDialog.vue';
@@ -58,6 +62,7 @@ const remainingText=computed(()=>{
         </template>
       </div>
 
+      <p v-if="bonus?.addition!=null" class="own-level-importance">{{t('Прибавка к каждому регулярному бонусу растёт с уровнем. Сейчас:','Each level increases your regular bonus. Current addition:')}} <EnergyAmount :amount="bonus.addition" prefix="+"/></p>
       <div class="own-level-progress">
         <strong>{{target.complete?t('Все уровни открыты','All levels unlocked'):t('До LVL ','To LVL ')+target.nextLevel}}</strong>
         <b>{{target.collected}}/{{personalSeriesCount}}</b>

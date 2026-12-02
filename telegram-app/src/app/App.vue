@@ -29,6 +29,9 @@ import GameHud from '../components/GameHud.vue';
 import TouchpadFloor from '../components/TouchpadFloor.vue';
 import GameFloorBrand from '../components/GameFloorBrand.vue';
 import EnergyWindow from '../features/EnergyWindow.vue';
+import EnergyBonusHelp from '../features/EnergyBonusHelp.vue';
+import DeveloperFeedback from '../features/DeveloperFeedback.vue';
+import OnboardingHost from '../features/OnboardingHost.vue';
 import AudioDiagnostics from '../features/AudioDiagnostics.vue';
 import ProfileWindow from '../features/ProfileWindow.vue';
 import RankingWindow from '../features/RankingWindow.vue';
@@ -50,6 +53,7 @@ import EnergyAmount from '../components/EnergyAmount.vue';
 import {prepareImpactGlyphs} from '../game/impact-glyphs';
 import {prepareAudio,installAudio} from '../platform/audio';
 import {prepareResultFonts} from '../services/result-fonts';
+const onboardingArena=ref<HTMLElement|null>(null);
 const canvas = ref<HTMLCanvasElement>(), touchpad = ref<HTMLElement>(), playingInput=ref<HTMLElement>();
 const fieldBackground=ref<HTMLCanvasElement>(),fieldBorder=ref<HTMLCanvasElement>();
 const drawerExpanded=ref(true);
@@ -139,7 +143,7 @@ onMounted(() => { disposeAudio=installAudio(); setupTelegram(); window.addEventL
 onBeforeUnmount(() => {unmounted=true;cancelAnimationFrame(extrasFrame);cancelAnimationFrame(awardFrame);removeReplayGate(); controller?.dispose(); disposeAudio?.(); adPresenter.destroy(); window.removeEventListener('resize', resize); window.visualViewport?.removeEventListener('resize', resize); telegram()?.offEvent('viewportChanged', resize); telegram()?.offEvent('safeAreaChanged', resize); telegram()?.offEvent('contentSafeAreaChanged', resize); nativeBack()?.BackButton.offClick(back); });
 </script>
 <template>
-  <main class="viewport" :style="css">
+  <main ref="onboardingArena" class="viewport" :style="css">
     <EnergyRewardMotion />
     <div class="game-shell" :data-control-hint-starts="controlHintState.successfulStarts" :data-control-hint-dismissed="controlHintState.dismissed">
       <TouchpadFloor :height="geometry.logicalHeight - geometry.hudHeight / geometry.scale - 133 - 16" />
@@ -170,6 +174,8 @@ onBeforeUnmount(() => {unmounted=true;cancelAnimationFrame(extrasFrame);cancelAn
       <EnergyWindow v-else-if="['energy','subscription','video','friends','feedback','packs','helmet','jump'].includes(state.screen)" />
       <AchievementsWindow v-else-if="state.screen==='achievements'" :model="achievementPanel" :locale="state.locale" :loading="!achievementPanel.confirmed" :error="state.error" @close="closeParityScreen" @retry="refreshAchievements" @open-statistic="openStatistic"/>
       <GameSettingsWindow v-else-if="state.screen==='game-settings'" :locale="state.locale" :preferences="state.preferences" :character-settings-enabled="state.presentation.characterSettingsEnabled" :error="state.error" @close="closeParityScreen" @change="settingChanged"/>
+      <EnergyBonusHelp v-else-if="state.screen==='bonus-help'"/>
+      <DeveloperFeedback v-else-if="state.screen==='developer-feedback'"/>
       <ProfileWindow v-else-if="state.screen === 'profile'" />
       <RankingWindow v-else-if="['ranking','history','player-result','name-actions'].includes(state.screen)" />
       <ResultWindow v-else-if="['result','share'].includes(state.screen)" />
@@ -183,6 +189,7 @@ onBeforeUnmount(() => {unmounted=true;cancelAnimationFrame(extrasFrame);cancelAn
       <AnalyticsEntryPrompt :ready="arenaReady"/>
       <BonusEntryPrompt :ready="arenaReady"/>
     </div>
+    <OnboardingHost :host="onboardingArena" :ready="arenaReady"/>
     <ControlHint v-if="showControlHint" :field="canvas" :player="world?.player" :active="!state.screen && !state.inviteNoticeOpen && !state.externalBusy" />
     <div ref="playingInput" class="playing-input-surface" :class="{'is-active':playingInputActive}" aria-hidden="true"></div>
   </main>

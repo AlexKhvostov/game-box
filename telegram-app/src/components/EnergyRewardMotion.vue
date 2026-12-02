@@ -3,7 +3,7 @@ import { ref, watch, onBeforeUnmount } from 'vue';
 import { state,world,pendingInviteRewards,markInvitePresented } from '../services/game-store';
 import {resultRewardEvent,type RewardEvent} from '../services/reward-events';
 import { rewardMotion } from '../services/energy-motion';
-import { rewardFrame, energyRoll, clamp, ease } from '../domain/reward-motion';
+import { rewardFrame, rewardDuration, energyRoll, clamp, ease } from '../domain/reward-motion';
 import { telegram } from '../platform/telegram';
 import EnergyBolt from './EnergyBolt.vue';
 type MotionReward=RewardEvent;
@@ -43,11 +43,12 @@ function glow(c:CanvasRenderingContext2D,x:number,y:number,w:number,h:number,col
 function tick(stamp:number) {
   if(!event.value)return;
   if(awardDismissed(event.value)){cancel();start();return;}
-  const p=clamp((stamp-started)/(event.value.counterOnly?320:reduced?180:1600)),f=rewardFrame(p,reduced);
-  const x=from.x+(to.x-from.x)*f.fly,y=from.y+(to.y-from.y)*f.fly-(reduced?0:Math.sin(Math.PI*f.flight)*30);
+  const p=clamp((stamp-started)/(event.value.counterOnly?320:rewardDuration(reduced,event.value.bonus))),f=rewardFrame(p,reduced,event.value.bonus);
+  const arc=reduced?0:Math.sin(Math.PI*f.fly),height=Math.max(33,Math.min(66,Math.abs(from.y-to.y)*.23));
+  const x=from.x+(to.x-from.x)*f.fly+arc*24,y=from.y+(to.y-from.y)*f.fly-arc*height;
   if(card.value){card.value.style.width=`${width}px`;card.value.style.transform=`translate(${x-width/2}px,${y-27}px) scale(${f.scale})`;card.value.style.opacity=String(f.labelOpacity);}
   if(stationary.value){stationary.value.style.width=`${width}px`;stationary.value.style.transform=`translate(${from.x-width/2}px,${from.y-27}px)`;stationary.value.style.opacity=String(reduced?1:clamp(p/.1125));}
-  rewardMotion.revealed=event.value.provisional?0:Math.round(event.value.amount*(event.value.counterOnly?ease(p):energyRoll(p,reduced)));
+  rewardMotion.revealed=event.value.provisional?0:Math.round(event.value.amount*(event.value.counterOnly?ease(p):energyRoll(p,reduced,event.value.bonus)));
   if(canvas.value){const c=canvas.value.getContext('2d')!,dpr=Math.min(devicePixelRatio,2);const w=window.innerWidth,h=window.innerHeight;if(canvas.value.width!==Math.round(w*dpr)||canvas.value.height!==Math.round(h*dpr)){canvas.value.width=Math.round(w*dpr);canvas.value.height=Math.round(h*dpr);}c.setTransform(dpr,0,0,dpr,0,0);c.clearRect(0,0,w,h);
     if(!reduced){const celebration=clamp(p/.6),shine=Math.sin(Math.PI*celebration),aura=.7+ease(celebration)*.5,flash=clamp((p-.04)/.27),wave=clamp((p-.08)/.32),flashSize=130*(.35+ease(flash)*1.15);
       glow(c,from.x,from.y,width*1.45*aura,width*1.35*aura,[[0,'#04223bf5'],[.26,'#04223bea'],[.47,'#ffdc3233'],[.7,'#00000000']],clamp(p/.1)*(1-clamp((p-.4)/.22)));
@@ -80,5 +81,5 @@ document.addEventListener('visibilitychange',hidden);window.addEventListener('re
 telegram()?.onEvent('deactivated',hidden);telegram()?.onEvent('activated',hidden);telegram()?.onEvent('viewportChanged',resize);
 onBeforeUnmount(()=>{cancel(true);document.removeEventListener('visibilitychange',hidden);window.removeEventListener('resize',resize);telegram()?.offEvent('deactivated',hidden);telegram()?.offEvent('activated',hidden);telegram()?.offEvent('viewportChanged',resize);});
 </script>
-<template><Teleport to="body"><div v-if="event&&!event.counterOnly" class="energy-reward-overlay energy-receipt-e01m" role="status" :aria-label="event.provisional?(state.locale==='ru'?`Бонус ${event.amount} энергии. Ожидает подтверждения`:`Bonus ${event.amount} energy. Awaiting confirmation`):(state.locale==='ru'?`Получено ${event.amount} энергии. Баланс ${event.after}`:`Received ${event.amount} energy. Balance ${event.after}`)"><canvas ref="canvas"/><div v-if="!event.source" ref="stationary" class="energy-receipt-source" aria-hidden="true"><strong :style="{fontSize:`${Math.min(36,75/(String(event.amount).length+1)*1.4)}px`}">+{{event.amount}}</strong><EnergyBolt/></div><div ref="card" class="energy-receipt-copy" aria-hidden="true"><strong :style="{fontSize:`${Math.min(36,75/(String(event.amount).length+1)*1.4)}px`}">+{{event.amount}}</strong><EnergyBolt/></div></div></Teleport></template>
+<template><Teleport to="body"><div v-if="event&&!event.counterOnly" class="energy-reward-overlay energy-receipt-e01m" role="status" :aria-label="event.provisional?(state.locale==='ru'?`Бонус ${event.amount} энергии. Ожидает подтверждения`:`Bonus ${event.amount} energy. Awaiting confirmation`):(state.locale==='ru'?`Получено ${event.amount} энергии. Баланс ${event.after}`:`Received ${event.amount} energy. Balance ${event.after}`)"><canvas ref="canvas"/><div v-if="reduced&&!event.source" ref="stationary" class="energy-receipt-source" aria-hidden="true"><strong :style="{fontSize:`${Math.min(36,75/(String(event.amount).length+1)*1.4)}px`}">+{{event.amount}}</strong><EnergyBolt/></div><div ref="card" class="energy-receipt-copy" aria-hidden="true"><strong :style="{fontSize:`${Math.min(36,75/(String(event.amount).length+1)*1.4)}px`}">+{{event.amount}}</strong><EnergyBolt/></div></div></Teleport></template>
 <style scoped>.energy-receipt-e01m{z-index:1000}.energy-receipt-source,.energy-receipt-copy{position:absolute;top:0;left:0;height:54px;display:flex;align-items:center;justify-content:center;gap:2px;transform-origin:center;opacity:0;color:#ffdc80;text-shadow:0 0 9px #ffda405c,0 2px 4px #00101f;font-weight:900;line-height:1;white-space:nowrap}.energy-receipt-source .energy-bolt,.energy-receipt-copy .energy-bolt{width:25px;height:34px;flex:none;filter:drop-shadow(0 0 4px #ffc84b66)}.energy-receipt-source strong,.energy-receipt-copy strong{font-weight:900;letter-spacing:-.7px}</style>

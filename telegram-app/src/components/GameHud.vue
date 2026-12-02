@@ -51,9 +51,9 @@ const bonusGlow=computed(()=>bonusReady.value&&!reducedMotion.value ? .86+.14*Ma
       <button v-analytics="{feature: 'profile', placement: 'hud'}" class="capsule account-capsule" :disabled="playing || state.externalBusy || !state.initialized" @click="openScreen('profile')"><GameArt class="hud-account-portrait" src="/assets/branding/ui/hud-player-portrait-v1.png"/><span class="hud-account-label">{{ state.locale === 'ru' ? 'Аккаунт' : 'Account' }}</span></button>
     </div>
     <div class="hud-bottom">
-      <HelmetIndicator :equipped="state.helmet" :snapshot="world" :locale="state.locale" :disabled="playing || state.externalBusy || !state.initialized" @open="openScreen('helmet')"/>
+      <HelmetIndicator data-onb-helmet :equipped="state.helmet" :snapshot="world" :locale="state.locale" :disabled="playing || state.externalBusy || !state.initialized" @open="openScreen('helmet')"/>
       <div ref="clockNode" class="clock" @click="timerTap"><strong :style="{fontSize:Math.max(7,Math.min(30,(clockWidth-4)/6.4))+'px'}">{{ timer }}</strong><small>{{ state.locale === 'ru' ? 'Риск' : 'Risk' }} {{ world?.riskCount ?? 0 }} · {{ state.locale === 'ru' ? 'Шаги' : 'Steps' }} {{ world?.runDistance ?? 0 }}</small></div>
-      <JumpIndicator :equipped="state.jump" :snapshot="world" :locale="state.locale" :disabled="playing || state.externalBusy || !state.initialized" :game="state.config?.config.game??{}" @open="openScreen('jump')"/>
+      <JumpIndicator data-onb-jump :equipped="state.jump" :snapshot="world" :locale="state.locale" :disabled="playing || state.externalBusy || !state.initialized" :game="state.config?.config.game??{}" @open="openScreen('jump')"/>
     </div>
     <Teleport to="body"><EasterEgg v-if="easterOpen" @close="closeEaster"/></Teleport>
   </header>
